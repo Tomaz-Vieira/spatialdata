@@ -1,13 +1,13 @@
-# pyright: strict
-
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from typing import Final
+from typing import Final, Literal
 from warnings import warn
 
+import dask.array as da
 import numpy as np
+import scipy
 import xarray as xr
 import ome_zarr_models.v06.coordinate_transforms as ozm06ct
 
@@ -31,29 +31,37 @@ class Point:
         )
 
 class PointArray:
-    points_by_axes: Final[ArrayLike]
+    data: Final[ArrayLike | xr.DataArray | da.Array]
     axes: Final[Sequence[Axis]]
+    axes_dim_index: Literal[0,1]
 
-    def __init__(self, *, points_by_axes: ArrayLike, axes: Sequence[Axis]):
-        assert len(points_by_axes.shape) == 2
-        assert points_by_axes.shape[1] == len(axes)
-        self.points_by_axes = points_by_axes
+    def __init__(self, *, data: ArrayLike | xr.DataArray | da.Array, axes_dim_index: Literal[0,1], axes: Sequence[Axis]):
+        assert len(data.shape) == 2
+        assert data.shape[axes_dim_index] == len(axes)
+        self.data = data
+        self.axes_dim_index = axes_dim_index
         self.axes = axes
         super().__init__()
 
     def as_xarray(self, *, points_dim_name: str, axes_dim_name: str) -> xr.DataArray:
+        match self.axes_dim_index:
+            case 0:
+                dims = [axes_dim_name, points_dim_name]
+            case 1:
+                dims = [points_dim_name, axes_dim_name]
+
         return xr.DataArray(
-            self.points_by_axes,
-            dims=[points_dim_name, axes_dim_name],
+            self.data,
+            dims=dims,
             coords={axes_dim_name: self.axes},
         )
 
     @classmethod
-    def from_xarray(cls, arr: xr.DataArray, points_dim_name: str, axes_dim_name: str) -> PointArray:
-        expected_dims = (points_dim_name, axes_dim_name)
-        if arr.dims != expected_dims: # FIXME: too strict?
-            # FIXME: custom exception
-            raise KeyError(f"Expected array to have dims == {expected_dims}")
+    def from_xarray(cls, arr: xr.DataArray, axes_dim_name: str) -> PointArray:
+        assert axes_dim_name in arr.dims
+        assert len(arr.shape) == 2
+        axes_dim_index = arr.dims.index(axes_dim_name)
+        assert axes_dim_index in (0, 1)
 
         axes_coord = arr.coords.get(axes_dim_name) # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
         if axes_coord is None:
@@ -66,26 +74,10 @@ class PointArray:
             axes.append(axis)
 
         return PointArray(
-            points_by_axes=arr.data,
+            data=arr.data,
+            axes_dim_index=axes_dim_index,
             axes=axes,
         )
-
-    def concat(self, other: PointArray) -> PointArray:
-        points_dim = "points"
-        axes_dim = "axes"
-        raw_concat = xr.concat(
-            [
-                self.as_xarray(points_dim_name=points_dim, axes_dim_name=axes_dim),
-                other.as_xarray(points_dim_name=points_dim, axes_dim_name=axes_dim),
-            ],
-            dim=points_dim
-        )
-        return PointArray(
-            points_by_axes=raw_concat.transpose(points_dim, axes_dim).values,
-            axes=self.axes,
-        )
-
-
 
 
 class BaseTransformationEdge(ABC):
@@ -320,6 +312,105 @@ class AffineEdge(BaseTransformationEdge):
             name=name,
         )
 
+    def linear_np(self) -> ArrayLike:
+        return self.linear.data # FIXME: guarantee axis order?
+
+    def translation_np(self) -> ArrayLike:
+        return self.translation.data # FIXME: guarantee axis order?
+
+    def decompose_full(self) -> tuple[AffineEdge, AffineEdge, ScaleEdge, ScaleEdge, TranslationEdge]:
+        if not self.is_square():
+            raise ValueError(f"Cant decompose non-square matrices")
+
+        matrix, translation_part, linear_part = self.affine, self.translation_np(), self.linear_np() # FIXME: axis order?
+
+        cond = np.linalg.cond(linear_part)
+        if cond > 1e10:
+            warn(
+                f"The linear part of the affine has a large condition number ({cond:.2e}). "
+                "The decomposition may be numerically inaccurate.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+        # RQ decomposition: linear_part = r @ q  (r upper-triangular, q orthogonal)
+        r, q = scipy.linalg.rq(linear_part)
+
+        # Ensure the diagonal of r is strictly positive.
+        sign_diag = np.sign(np.diag(r))
+        sign_diag[sign_diag == 0] = 1.0  # treat zero pivots as positive
+        d = np.diag(sign_diag)
+        r_pos = r @ d  # upper-triangular, positive diagonal
+        q_adj = d @ q  # still orthogonal
+
+        # Split r_pos into scale and shear.
+        scale_values = np.diag(r_pos)  # all positive
+        scale_matrix = np.diag(scale_values)
+        shear_matrix = np.linalg.inv(scale_matrix) @ r_pos  # upper-tri, 1s on diag
+
+        # Split q_adj into rotation (det = +1) and an axis-aligned reflection.
+        # Reflection flips only the first axis when det(q_adj) = -1.
+        det_sign = float(np.round(np.linalg.det(q_adj)))  # ±1 # pyright: ignore [reportUnknownArgumentType]
+        reflection_values = np.ones(linear_part.shape[0])
+        reflection_values[0] = det_sign
+        reflection_matrix = np.diag(reflection_values)
+        # q_adj = rotation_matrix @ reflection_matrix  ->  rotation_matrix = q_adj @ reflection_matrix
+        rotation_matrix = q_adj @ reflection_matrix  # det = det_sign * det_sign = 1
+
+        # Conjugate rotation and shear by the reflection so the sequence becomes
+        # [rotation', shear', reflection, scale, translation]. This lets callers
+        # bundle the reflection with either the shear or the scale.
+        # rotation' = reflection @ rotation @ reflection  (still orthogonal, det = 1)
+        # shear'    = reflection @ shear    @ reflection  (still upper-tri, 1s on diag)
+        rotation_matrix_adj = reflection_matrix @ rotation_matrix @ reflection_matrix
+        shear_matrix_adj = reflection_matrix @ shear_matrix @ reflection_matrix
+
+        if not np.allclose(
+            scale_matrix @ reflection_matrix @ shear_matrix_adj @ rotation_matrix_adj,
+            linear_part,
+        ):
+            raise RuntimeError("Affine decomposition failed internal consistency check. Please report this bug.")
+
+        # Chain: self.input -> rotation -> shear -> reflection -> scale -> translation -> self.output
+        num_axes = self.input.num_axes
+        rotation = AffineEdge(
+            input=self.input,
+            output=vert.CoordSystem.create_dummy(axes=num_axes),
+            linear=rotation_matrix_adj,
+        )
+        shear = AffineEdge(
+            input=rotation.output,
+            output=vert.CoordSystem.create_dummy(axes=num_axes),
+            linear=shear_matrix_adj,
+        )
+        reflection = ScaleEdge(
+            input=shear.output,
+            output=vert.CoordSystem.create_dummy(axes=num_axes),
+            scale=reflection_values,
+        )
+        scale = ScaleEdge(
+            input=reflection.output,
+            output=vert.CoordSystem.create_dummy(axes=num_axes),
+            scale=scale_values,
+        )
+        translation = TranslationEdge(
+            input=scale.output,
+            output=self.output,
+            translation=translation_part,
+        )
+
+        check_m = SequenceEdge(transformations=[rotation, shear, reflection, scale, translation]).to_affine().affine
+        assert np.allclose(check_m, matrix)
+        return rotation, shear, reflection, scale, translation
+
+    def is_square(self) -> bool:
+        return self.input.num_axes == self.output.num_axes
+
+    def is_identity(self) -> bool:
+        if self.input.num_axes != self.output.num_axes:
+            return False
+        return np.allclose(self.affine, np.eye(self.input.num_axes + 1))
+
     def inverse(self, name: str | None = None) -> AffineEdge | None:
         cond = np.linalg.cond(self.affine)
         if cond > 1e10:
@@ -346,7 +437,7 @@ class AffineEdge(BaseTransformationEdge):
         raw_points = points.as_xarray(points_dim_name="points", axes_dim_name=self.INPUT_AXES)
         # FIXME: can we get the result correct instead of transposing?
         raw_out = ((self.linear @ raw_points) + self.translation).transpose("points", self.OUTPUT_AXES)
-        return PointArray.from_xarray(arr=raw_out, axes_dim_name=self.OUTPUT_AXES, points_dim_name="points")
+        return PointArray.from_xarray(arr=raw_out, axes_dim_name=self.OUTPUT_AXES)
 
     def transform_points(self, points: ArrayLike) -> ArrayLike:
         """
@@ -1153,7 +1244,7 @@ class ByDimensionEdge(BaseTransformationEdge):
             input_columns_stacked: ArrayLike = np.stack(input_columns, axis=1)
             output_columns_t = t.transform_points(input_columns_stacked)
             for ax, col in zip(t.output.axes_names, output_columns_t.T, strict=True):
-                output_columns[ax] = col  # type: ignore[assignment]
+                output_columns[ax] = col
         output: ArrayLike = np.stack([output_columns[ax] for ax in output_axes], axis=1)
         return output
 

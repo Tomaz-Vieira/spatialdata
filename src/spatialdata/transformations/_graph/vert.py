@@ -208,9 +208,10 @@ class CoordSystem:
     @classmethod
     def create_dummy(cls, *, axes: int | Sequence[Axis]) -> CoordSystem:
         if isinstance(axes, int):
+            from uuid import uuid4
             axes = tuple(
                 Axis(
-                    name=f"axis_{ax_idx}",
+                    name=f"axis_{ax_idx}_{uuid4()}",
                     type=NgffAxisType.SPACE,
                     discrete=None,
                 )

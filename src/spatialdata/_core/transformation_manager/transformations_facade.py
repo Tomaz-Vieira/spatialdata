@@ -1,9 +1,9 @@
 from __future__ import annotations
 from collections.abc import Mapping
+import contextlib
 from dataclasses import dataclass
 import itertools
-import math
-from typing import Any, Collection, Final, Literal, NewType, Sequence
+from typing import Any, Collection, Final, Literal, NewType, Sequence, cast
 from pandas.api.extensions import ExtensionDtype
 import warnings
 
@@ -11,13 +11,16 @@ import xarray as xr
 import xarray.indexes as xri
 import numpy as np
 import pandas as pd
-from dask.dataframe import DataFrame as DaskDataFrame
+import dask.dataframe as dd
+from dask.array.core import Array as DaskArray
+import dask.array as da
 from anndata import AnnData
 from geopandas import GeoDataFrame
 
 from spatialdata.models.models import validate_table_attr_keys
 from spatialdata.models.types import ElementKey
 from spatialdata.transformations._graph import (
+    AffineEdge,
     Axis,
     BaseTransformationEdge,
     CoordSystem,
@@ -25,6 +28,7 @@ from spatialdata.transformations._graph import (
 )
 from spatialdata.transformations._graph.edges.ngff_aligned_edges import PointArray
 from spatialdata.transformations._graph.graph import AutoCreated, CsVert, Edge, Provenance
+from spatialdata._utils import disable_dask_tune_optimization
 
 IndexOrCoord = xr.DataArray | xri.RangeIndex | xri.PandasIndex
 
@@ -101,8 +105,8 @@ class MultiscaleRaster:
         for scale in self._scales:
             coords_or_index = try_get_coords_or_index(scale, axis)
             match coords_or_index:
-                case xr.DataArray() as da:
-                    increasing: bool = (da[0] < da[-1]).item()
+                case xr.DataArray() as data_array:
+                    increasing: bool = (data_array[0] < data_array[-1]).item()
                     start, stop = extent.to_start_stop(mode="increasing" if increasing else "decreasing")
                     cropped = scale.sel(indexers={axis.name: slice(start, stop)}) # pyright: ignore [reportUnknownMemberType]
                 case xri.PandasIndex() as pd_idx:
@@ -123,9 +127,10 @@ class MultiscaleRaster:
             _private=True
         )
 
-    def box_sel(self, box: AxisAlignedBoundingBox) -> MultiscaleRaster:
+    def box_sel(self, *, intrinsic_box: AxisAlignedBoundingBox) -> MultiscaleRaster:
+        assert set(self.intrinsic.axes) == set(ax for ax in intrinsic_box.extents.keys())
         raster = self
-        for axis, extent in box.extents.items():
+        for axis, extent in intrinsic_box.extents.items():
             raster = raster.sel(axis, extent)
         return raster
 
@@ -146,8 +151,8 @@ class Image:
     def dtype(self) -> np.dtype[Any]:
         return self._raster.dtype
 
-    def box_sel(self, box: AxisAlignedBoundingBox) -> Image:
-        return Image(self._raster.box_sel(box))
+    def box_sel(self, intrinsic_box: AxisAlignedBoundingBox) -> Image:
+        return Image(self._raster.box_sel(intrinsic_box=intrinsic_box))
 
 
 class Label:
@@ -170,19 +175,19 @@ class Label:
     def dtype(self) -> np.dtype[Any]:
         return self._raster.dtype
 
-    def box_sel(self, box: AxisAlignedBoundingBox) -> Label:
-        return Label(self._raster.box_sel(box))
+    def box_sel(self, *, intrinsic_box: AxisAlignedBoundingBox) -> Label:
+        return Label(self._raster.box_sel(intrinsic_box=intrinsic_box))
 
 
 class Points:
     def __init__(
         self,
-        points: DaskDataFrame,
+        points: dd.DataFrame,
         intrinisc: CoordSystem,
         feature_key: str | None,
         instance_key: str | None,
     ) -> None:
-        self._points: Final[DaskDataFrame] = points
+        self._points: Final[dd.DataFrame] = points
         self.intrinsic: Final[CoordSystem] = intrinisc
         self.feature_key: Final[str | None] = feature_key
         self.instance_key: Final[str | None] = instance_key
@@ -195,7 +200,7 @@ class Points:
     @classmethod
     def parse(
         cls,
-        data: DaskDataFrame,
+        data: dd.DataFrame,
         intrinsic: CoordSystem,
         *,
         feature_key: str | None,
@@ -221,8 +226,97 @@ class Points:
             raise ValueError(f"instance key '{instance_key}' is not a name of any column")
         return Points(points=data, intrinisc=intrinsic, feature_key=feature_key, instance_key=instance_key)
 
-    def box_sel(self, box: AxisAlignedBoundingBox) -> Points:
-        raise NotImplementedError()
+    def inside_box_mask(self, *, intrinsic_box: AxisAlignedBoundingBox) -> dd.Series:
+        assert set(self.intrinsic.axes) == set(intrinsic_box.extents.keys())
+
+        mask = self._points.assign(**{"mask": True})["mask"] # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
+        assert isinstance(mask, dd.Series)
+
+        for axis, extent in intrinsic_box.extents.items():
+            column = cast(dd.Series, self._points[axis.name])
+            start, stop = extent.to_start_stop(mode="increasing")
+            mask &= column.gte(start) & column.lte(stop) # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
+            assert isinstance(mask, dd.Series)
+
+        return mask
+
+    def masked(self, mask: dd.Series) -> Points:
+        assert mask.dtype == np.bool # pyright: ignore [reportUnknownMemberType]
+        masked_points = self._points[mask] # pyright: ignore [reportUnknownVariableType]
+        assert isinstance(masked_points, dd.DataFrame)
+        return Points(
+            feature_key=self.feature_key,
+            instance_key=self.instance_key,
+            intrinisc=self.intrinsic,
+            points=masked_points
+        )
+
+    def box_sel(self, *, intrinsic_box: AxisAlignedBoundingBox) -> Points:
+        assert set(self.intrinsic.axes) == set(ax for ax in intrinsic_box.extents.keys())
+
+        mask = self.inside_box_mask(intrinsic_box=intrinsic_box)
+        return self.masked(mask)
+
+    def as_dask_point_array(self) -> PointArray:
+        coord_columns: list[DaskArray] = []
+        for ax in self.intrinsic.axes_names:
+            coord_column = self._points[ax].to_dask_array() # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
+            assert isinstance(coord_column, DaskArray)
+            coord_columns.append(coord_column)
+
+        concatenated_cols = da.concatenate(coord_columns, axis=1, allow_unknown_chunksizes=True) # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
+        assert isinstance(concatenated_cols, da.Array)
+
+        return PointArray(data=concatenated_cols, axes=self.intrinsic.axes, axes_dim_index=1)
+
+    # FIXME: accept any transforms
+    def transformed(self, *, intrinsic_to_foreign: AffineEdge) -> Points:
+        assert self.intrinsic == intrinsic_to_foreign.input
+
+        # Dask's expression optimizer can collapse partitions at compute time, making the partition
+        # structure inside vs. outside a disable_dask_tune_optimization() context inconsistent. To avoid
+        # index-alignment failures (e.g. "cannot reindex on an axis with duplicate labels" from parquet
+        # files that each start their index at 0) and length-mismatch errors, we materialise the non-axis
+        # columns and compute the axis arrays inside a single context where the partition structure is
+        # stable, then do plain pandas operations and re-wrap with dd.from_delayed (not dd.from_pandas,
+        # which sorts by index and would scramble rows for non-monotonic or duplicate indices).
+        with disable_dask_tune_optimization() if self._points.npartitions > 1 else contextlib.nullcontext(): # pyright: ignore [reportUnknownMemberType]
+            intrinsic_points = self.as_dask_point_array()
+            foreign_points_array = intrinsic_to_foreign.transform_labeled_points(intrinsic_points)
+            # Compute non-axis columns while the partition structure is still stable; preserves original index.
+            new_points_df = self._points.drop(columns=self.intrinsic.axes_names) # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
+            assert isinstance(new_points_df, dd.DataFrame)
+
+        foreign_points = foreign_points_array.as_xarray(points_dim_name="points", axes_dim_name="axes")
+        for ax in intrinsic_to_foreign.output.axes:
+            new_points_df[ax.name] = foreign_points.sel(indexers={"axes": ax}) # pyright: ignore [reportUnknownMemberType]
+
+        return Points(
+            feature_key=self.feature_key,
+            instance_key=self.instance_key,
+            intrinisc=intrinsic_to_foreign.output,
+            points=new_points_df,
+        )
+
+
+    def foreign_box_sel(self, *, foreign_box: AxisAlignedBoundingBox, intrinsic_to_foreign: AffineEdge) -> Points:
+        assert intrinsic_to_foreign.input == self.intrinsic
+        assert set(intrinsic_to_foreign.output.axes) == set(foreign_box.extents.keys())
+
+        foreign_to_intrinsic = intrinsic_to_foreign.inverse()
+        if foreign_to_intrinsic is None:
+            raise ValueError(f"intrisic_to_foreign is not invertible")
+
+        intrinsic_box = foreign_box.transformed(foreign_to_intrinsic)
+        intrinsic_pre_filtered = self.box_sel(intrinsic_box=intrinsic_box)
+
+        rotation_to_foreign, shear, _reflection, _scale, _translation_from_intrinsic = intrinsic_to_foreign.decompose_full()
+        if rotation_to_foreign.is_identity() and shear.is_identity():
+            return intrinsic_pre_filtered
+
+        foreign_pre_filtered = intrinsic_pre_filtered.transformed(intrinsic_to_foreign=intrinsic_to_foreign)
+        mask = foreign_pre_filtered.inside_box_mask(intrinsic_box=foreign_box)
+        return intrinsic_pre_filtered.masked(mask)
 
 
 class Shape:
@@ -240,7 +334,7 @@ class Shape:
         # ShapesModel.validate(raw) # FIXME
         return Shape(raw, intrinsic=csintrinsic)
 
-    def box_sel(self, box: AxisAlignedBoundingBox) -> Shape:
+    def box_sel(self, intrinsic_box: AxisAlignedBoundingBox) -> Shape:
         raise NotImplementedError()
 
 
@@ -411,8 +505,9 @@ class AxisAlignedBoundingBox:
         minimum, maximum = self.to_start_stop()
         box_corners = list(itertools.product(*zip(minimum, maximum)))
         return PointArray(
-            points_by_axes=np.asarray(box_corners),
+            data=np.asarray(box_corners),
             axes=list(self.extents.keys()),
+            axes_dim_index=1,
         )
 
     def transformed(self, transf: BaseTransformationEdge) -> AxisAlignedBoundingBox:
@@ -634,7 +729,7 @@ class SpatialDataCore:
                         raise ValueError(f"Only path between target and {element_key} is reverse, but transformations are not invertible")
 
                 intrinsic_box = box.transformed(transform_to_intrinsic)
-                cropped = element.box_sel(intrinsic_box)
+                cropped = element.box_sel(intrinsic_box=intrinsic_box)
                 match cropped:
                     case Image():
                         images[element_key] = cropped

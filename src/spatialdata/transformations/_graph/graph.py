@@ -18,13 +18,7 @@ from spatialdata.transformations._graph.edges.ngff_aligned_edges import BaseTran
 from spatialdata.transformations._graph.exceptions import (
     CoordinateSystemHasTransformationsError,
     CoordinateSystemNotFoundError,
-    InvalidPathError,
     TransformationNotFoundError,
-    TransformationPathAmbiguousError,
-    TransformationPathAmbiguousMultipleEdgeExpectedError,
-    TransformationPathAmbiguousNoEdgeExpectedError,
-    TransformationPathNotFoundError,
-    TransformationPathNotSimple,
 )
 from spatialdata.transformations._graph.vert import CoordSystem
 
@@ -83,6 +77,7 @@ class CsVert:
     def __hash__(self) -> int:
         return hash(self.id)
 
+    # pyrefly: ignore [bad-override]
     def __eq__(self, value: CsVert, /) -> bool: # pyright: ignore [reportIncompatibleMethodOverride]
         if not isinstance(value, CsVert): # pyright: ignore [reportUnnecessaryIsInstance]
             return False
@@ -399,7 +394,7 @@ class TransformationGraph:
     def edges(self, fro: CsVert | None = None, to: CsVert | None = None) -> Edges:
         match (fro, to):
             case(None, None):
-                def edges():
+                def edges() -> Iterator[Edge]:
                     for src_node, tgt_node, edge_key, edge_attrs in self._graph.edges(keys=True, data=True):
                         assert isinstance(edge_key, EdgeKey)
                         yield Edge(origin=src_node, target=tgt_node, attrs=edge_attrs, key=edge_key)
@@ -408,7 +403,8 @@ class TransformationGraph:
             case(CsVert(), CsVert()):
                 self.assert_coordinate_system_exists(fro)
                 self.assert_coordinate_system_exists(to)
-                def edges():
+                def edges() -> Iterator[Edge]:
+                    # pyrefly: ignore [implicit-bool]
                     for edge_key, edge_attrs in (self._graph.get_edge_data(fro, to) or {}).items():
                         assert isinstance(edge_key, EdgeKey)
                         yield Edge(origin=fro, target=to, attrs=edge_attrs, key=edge_key)
@@ -416,7 +412,7 @@ class TransformationGraph:
 
             case(CsVert(), None):
                 self.assert_coordinate_system_exists(fro)
-                def edges():
+                def edges() -> Iterator[Edge]:
                     for src_node, tgt_node, edge_key, edge_attrs in self._graph.edges(fro, keys=True, data=True):
                         assert isinstance(edge_key, EdgeKey)
                         yield Edge(origin=src_node, target=tgt_node, attrs=edge_attrs, key=edge_key)
@@ -424,7 +420,7 @@ class TransformationGraph:
 
             case(None, CsVert()):
                 self.assert_coordinate_system_exists(to)
-                def edges():
+                def edges() -> Iterator[Edge]:
                     for src_node, tgt_node, edge_key, edge_attrs in self._graph.in_edges(to, keys=True, data=True):
                         assert isinstance(edge_key, EdgeKey)
                         yield Edge(origin=src_node, target=tgt_node, attrs=edge_attrs, key=edge_key)
@@ -438,7 +434,7 @@ class TransformationGraph:
             graph=self,
         )
 
-    def remove_vert(self, vert: CsVert):
+    def remove_vert(self, vert: CsVert) -> None:
         self.assert_coordinate_system_exists(vert)
         self._graph.remove_node(vert)
 
@@ -544,7 +540,7 @@ class TransformationGraph:
                 .filter(lambda v, _: v.name == provenance.name)
                 .first()
             )
-            if conflict:
+            if conflict is not None:
                 # FIXME: custom exception
                 raise ValueError(f"There is another node with the same name: {conflict}")
 
@@ -585,7 +581,7 @@ class TransformationGraph:
 
         edge_key = EdgeKey.create()
         edge_attributes = EdgeAttrs(name=name, transform=transformation)
-        self._graph.add_edge(source, target, key=edge_key, **edge_attributes)
+        _ = self._graph.add_edge(source, target, key=edge_key, **edge_attributes)
 
         return edge_key
 
@@ -637,171 +633,6 @@ class TransformationGraph:
         self.assert_coordinate_system_exists(b)
         for edge in self.edges_between(a, b).collect(list):
             self._graph.remove_edge(edge.origin, edge.target, key=edge.key)
-
-    def _get_transformation_sequences_from_simple_paths_after_disambiguation(
-        self,
-        paths: list[list[CsVert]],
-        expected_intermediate_edge_keys: Sequence[EdgeKey] | None,
-    ) -> list[SequenceEdge]:
-        """
-        Traverses paths to form sequence of Transformations.
-
-        In case of ambiguity looks into `expected_intermediate_transformations` to disambiguate.
-
-        Parameters
-        ----------
-        paths
-            Sequence of list of nodes.
-        expected_intermediate_edge_keys
-            List of edges, for use when multiple edges are found between two coordinate systems in a path.
-
-        Returns
-        -------
-        List of transformation edges, each an instance of the transformation class Sequence.
-
-        Raises
-        ------
-        TransformationPathNotSimple
-            If any path in `paths` is not simple, i.e., has recurring coordinate systems.
-        """
-        for path in paths:
-            if len(set(path)) != len(path):
-                raise TransformationPathNotSimple([x.name for x in path])
-
-        expected_intermediate_transformation_edge_keys = set(expected_intermediate_edge_keys or ())
-
-        all_sequences: list[SequenceEdge] = []
-        deduplicated_paths = list({repr(x): x for x in paths}.values())
-        for path in deduplicated_paths:
-            if len(path) <= 1:
-                raise InvalidPathError([x.name for x in path])
-
-            transformation_list: list[BaseTransformationEdge] = []
-            for i in range(len(path) - 1):
-                source_cs_here, target_cs_here = path[i], path[i + 1]
-                edge_data  = self._graph.get_edge_data(source_cs_here, target_cs_here)
-                if len(edge_data) > 1:
-                    # when there are multiple edges between a pair of coordinate systems in the path
-                    # find the expected edge based on key
-                    expected_intermediate_transformation_key_here = (
-                        expected_intermediate_transformation_edge_keys & set(edge_data.keys())
-                    )
-                    if len(expected_intermediate_transformation_key_here) == 0:
-                        # transformation was not specified in `expected_intermediate_transformations` for disambiguation
-                        raise TransformationPathAmbiguousNoEdgeExpectedError(source_cs_here.name, target_cs_here.name)
-                    if len(expected_intermediate_transformation_key_here) > 1:
-                        # multiple transformations were specified in `expected_intermediate_transformations`
-                        # for disambiguation
-                        raise TransformationPathAmbiguousMultipleEdgeExpectedError(
-                            source_cs_here.name, target_cs_here.name, len(expected_intermediate_transformation_key_here)
-                        )
-                    edge_key_to_use = list(expected_intermediate_transformation_key_here)[0]
-                    transformation_list.append(edge_data[edge_key_to_use][TRANSFORM_KEY])
-                else:
-                    # Only one edge, no ambiguity
-                    edge_key = next(iter(edge_data.keys()))
-                    transformation_list.append(edge_data[edge_key][TRANSFORM_KEY])
-            all_sequences.append(SequenceEdge(transformations=transformation_list))
-        return all_sequences
-
-    def get_all_shortest_transformation_sequences(
-        self,
-        source: CsVert,
-        target: CsVert,
-        expected_intermediate_edge_keys: Sequence[EdgeKey] = (),
-    ) -> list[SequenceEdge]:
-        """
-        Get all shortest sequences of transformations between two coordinate systems.
-
-        Parameters
-        ----------
-        source_cs
-            The source coordinate system.
-        target_cs
-            The target coordinate system.
-        expected_intermediate_edge_keys
-            List of keys of intermediate edges.
-            Used to choose an edge when multiple edges are found between the same coordinate systems.
-
-        Returns
-        -------
-        list[Sequence]
-            All shortest sequences of transformations from source_cs to target_cs.
-            When multiple transformations are defined between the same coordinate systems, only those containing
-            a transformation among intermediate transformations are included.
-
-        Raises
-        ------
-        CoordinateSystemNotFoundError
-            If either coordinate system does not exist.
-        TransformationPathNotFoundError
-            If no path exists between the source and target coordinate systems.
-        TransformationPathAmbiguousError
-            When multiple transformations are defined between the same coordinate systems and transformations
-            are not specified in `expeceted_intermediate_transformations` for disambiguation.
-        """
-        try:
-            g = cast("nx.MultiDiGraph[CsVert, dict[str, Any], dict[str, Any]]", self._graph) #FIXME: can we not cast?
-            paths = list(nx.all_shortest_paths(g, source=source, target=target))
-        except nx.NetworkXNoPath as nxe:
-            raise TransformationPathNotFoundError(source.name, target.name) from nxe
-
-        try:
-            return self._get_transformation_sequences_from_simple_paths_after_disambiguation(
-                paths, expected_intermediate_edge_keys
-            )
-        except TransformationPathAmbiguousError as tpae:
-            raise TransformationPathAmbiguousError(source.name, target.name) from tpae
-
-    def get_all_transformation_sequences(
-        self,
-        source_cs: CsVert,
-        target_cs: CsVert,
-        expected_intermediate_edge_keys: Sequence[EdgeKey] = (),
-    ) -> list[SequenceEdge]:
-        """
-        Get all existing sequences of transformations between two coordinate systems.
-
-        Parameters
-        ----------
-        source_cs
-            The source coordinate system.
-        target_cs
-            The target coordinate system.
-        expected_intermediate_edge_keys
-            List of keys of intermediate edges expected.
-            Used to choose an edge when multiple edges are found between the same coordinate systems.
-
-        Returns
-        -------
-        list[Sequence]
-            All existing sequences of transformations from source_cs to target_cs.
-            When multiple transformations are defined between the same coordinate systems, only those containing
-            a transformation among intermediate transformations are included.
-
-        Raises
-        ------
-        CoordinateSystemNotFoundError
-            If either coordinate system does not exist.
-        TransformationPathNotFoundError
-            If no path exists between the source and target coordinate systems.
-        TransformationPathAmbiguousError
-            When multiple transformations are defined between the same coordinate systems and transformations
-            are not specified in `expected_intermediate_transformations` for disambiguation.
-        """
-        try:
-            from typing import cast
-            g = cast("nx.MultiDiGraph[CsVert, dict[str, Any], dict[str, Any]]", self._graph) #FIXME: can we not cast?
-            paths = list(nx.all_simple_paths(g, source=source_cs, target=target_cs))
-        except nx.NetworkXNoPath as nxe:
-            raise TransformationPathNotFoundError(source_cs.name, target_cs.name) from nxe
-
-        try:
-            return self._get_transformation_sequences_from_simple_paths_after_disambiguation(
-                paths, expected_intermediate_edge_keys
-            )
-        except TransformationPathAmbiguousError as tpae:
-            raise tpae from TransformationPathAmbiguousError(source_cs.name, target_cs.name)
 
     @override
     def __repr__(self) -> str:
