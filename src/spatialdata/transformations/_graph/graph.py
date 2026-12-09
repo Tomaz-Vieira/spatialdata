@@ -303,7 +303,7 @@ class Edges:
         return self.filter(filter=filter)
 
     def map[T](self, f: Callable[[Edge], T]) -> Iterator[T]:
-        return map(f, self.edges)
+        return map(f, self)
 
     def collect[T](self, f: Callable[[Iterator[Edge]], T]) -> T:
         return f(self)
@@ -354,7 +354,7 @@ class EdgePaths:
         return EdgePaths(paths=self.paths, graph=self.graph, filters=[*self.filters, filter])
 
     def map[T](self, f: Callable[[EdgePath], T]) -> Iterator[T]:
-        return map(f, self.paths)
+        return map(f, self)
 
     def first(self) -> EdgePath | None:
         try:

@@ -12,17 +12,12 @@ from spatialdata.transformations._graph import (
     CoordinateSystemNotFoundError,
     CoordSystem,
     ScaleEdge,
-    SequenceEdge,
     TransformationGraph,
     TransformationNotFoundError,
-    TransformationPathAmbiguousError,
-    TransformationPathAmbiguousMultipleEdgeExpectedError,
-    TransformationPathAmbiguousNoEdgeExpectedError,
-    TransformationPathNotFoundError,
     TranslationEdge,
 )
 from spatialdata.transformations._graph.exceptions import CoordinateSystemHasTransformationsError
-from spatialdata.transformations._graph.graph import CsVert, Edge, EdgeAttrs, EdgeKey, UserCreated
+from spatialdata.transformations._graph.graph import CsVert, Edge, EdgeAttrs, EdgeKey, EdgePath, EdgePaths, UserCreated
 
 CS_XY = CoordSystem(
     axes=(
@@ -246,18 +241,16 @@ def test_remove_specific_transformation_between_coordinate_systems_non_existent(
         tm.remove_transformation(edge)
 
 
-def assert_sequences_equivalent(
-    result_sequences: list[SequenceEdge], expected_transform_lists: list[list[BaseTransformationEdge]]
-):
-
-    assert len(result_sequences) == len(expected_transform_lists)
-    assert all(isinstance(x, SequenceEdge) for x in result_sequences)
-    transformation_sequences_found = [x.transformations for x in result_sequences]
-    assert set(map(tuple, expected_transform_lists)) == set(map(tuple, transformation_sequences_found))
+def assert_paths_equivalent(
+    result_paths: EdgePaths, expected_transform_lists: list[list[BaseTransformationEdge]]
+) -> None:
+    found = [tuple(e.attrs["transform"] for e in path.edges) for path in result_paths]
+    assert len(found) == len(expected_transform_lists)
+    assert set(found) == set(map(tuple, expected_transform_lists))
 
 
-def test_get_all_shortest_transformation_sequences_direct():
-    """Test getting all shortest transformation sequences for a direct transformation path."""
+def test_shortest_paths_direct():
+    """Test getting all shortest paths for a direct transformation path."""
     tm = TransformationGraph()
     v1 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs1"))
     v2 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs2"))
@@ -271,12 +264,11 @@ def test_get_all_shortest_transformation_sequences_direct():
     tm.add_edge(v2, v3, cs2_to_cs3, name=None)
     tm.add_edge(v1, v3, cs1_to_cs3, name=None)
 
-    sequences = tm.get_all_shortest_transformation_sequences(v1, v3)
-    assert_sequences_equivalent(sequences, [[cs1_to_cs3]])
+    assert_paths_equivalent(tm.shortest_paths(v1, v3), [[cs1_to_cs3]])
 
 
-def test_get_all_shortest_transformation_sequences_indirect_one_path():
-    """Test getting all shortest transformation sequences for one indirect transformation path."""
+def test_shortest_paths_indirect_one_path():
+    """Test getting all shortest paths for one indirect transformation path."""
     tm = TransformationGraph()
     v1 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs1"))
     v2 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs2"))
@@ -287,12 +279,11 @@ def test_get_all_shortest_transformation_sequences_indirect_one_path():
     tm.add_edge(v1, v2, cs1_to_cs2, name=None)
     tm.add_edge(v2, v3, cs2_to_cs3, name=None)
 
-    sequences = tm.get_all_shortest_transformation_sequences(v1, v3)
-    assert_sequences_equivalent(sequences, [[cs1_to_cs2, cs2_to_cs3]])
+    assert_paths_equivalent(tm.shortest_paths(v1, v3), [[cs1_to_cs2, cs2_to_cs3]])
 
 
-def test_get_all_shortest_transformation_sequences_indirect_two_paths():
-    """Test getting all shortest transformation sequences for two indirect transformation paths."""
+def test_shortest_paths_indirect_two_paths():
+    """Test getting all shortest paths for two indirect transformation paths."""
     tm = TransformationGraph()
     v1 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs1"))
     v2 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs2"))
@@ -308,12 +299,11 @@ def test_get_all_shortest_transformation_sequences_indirect_two_paths():
     tm.add_edge(v1, v4, cs1_to_cs4, name=None)
     tm.add_edge(v4, v3, cs4_to_cs3, name=None)
 
-    sequences = tm.get_all_shortest_transformation_sequences(v1, v3)
-    assert_sequences_equivalent(sequences, [[cs1_to_cs4, cs4_to_cs3], [cs1_to_cs2, cs2_to_cs3]])
+    assert_paths_equivalent(tm.shortest_paths(v1, v3), [[cs1_to_cs4, cs4_to_cs3], [cs1_to_cs2, cs2_to_cs3]])
 
 
-def test_get_all_shortest_transformation_sequences_no_path():
-    """Test that getting all shortest transformation sequences with no path raises TransformationPathNotFoundError."""
+def test_shortest_paths_no_path():
+    """Test that shortest paths between disconnected coordinate systems is empty."""
     tm = TransformationGraph()
     v1 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs1"))
     v2 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs2"))
@@ -323,204 +313,77 @@ def test_get_all_shortest_transformation_sequences_no_path():
     tm.add_edge(v1, v2, TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY), name=None)
     tm.add_edge(v2, v3, TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY), name=None)
 
-    with pytest.raises(TransformationPathNotFoundError, match="No transformation path found from cs1 to cs4"):
-        tm.get_all_shortest_transformation_sequences(v1, v4)
+    assert tm.shortest_paths(v1, v4).first() is None
+    # edges are directed, so there is no path back either
+    assert tm.shortest_paths(v3, v1).first() is None
 
 
-def test_get_all_shortest_transformation_sequences_multiple_paths_multiple_edges_success():
-    """Test getting all shortest transformation sequences, with multiple path and multiple edges between nodes."""
+def _build_graph_with_parallel_edges() -> tuple[
+    TransformationGraph, CsVert, CsVert, list[BaseTransformationEdge], EdgeKey, EdgeKey
+]:
+    """cs1 -> {cs2, cs4} -> cs3 => cs5, with two parallel edges (scale and affine) between cs3 and cs5."""
     tm = TransformationGraph()
     v1 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs1"))
     v2 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs2"))
     v3 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs3"))
     v4 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs4"))
     v5 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs5"))
-    cs1_to_cs2 = TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY)
-    cs2_to_cs3 = TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY)
-    cs1_to_cs4 = TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY)
-    cs4_to_cs3 = TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY)
-    cs3_to_cs5_scale = ScaleEdge(scale=np.array([2, 2]), input=CS_XY, output=CS_XY)
-    cs3_to_cs5_affine = AffineEdge(linear=np.identity(2), translation=np.array([0, 0]), input=CS_XY, output=CS_XY)
-
-    tm.add_edge(v1, v2, cs1_to_cs2, name=None)
-    tm.add_edge(v2, v3, cs2_to_cs3, name=None)
-    tm.add_edge(v1, v4, cs1_to_cs4, name=None)
-    tm.add_edge(v4, v3, cs4_to_cs3, name=None)
-    scale_key = tm.add_edge(v3, v5, cs3_to_cs5_scale, name=None)
-    tm.add_edge(v3, v5, cs3_to_cs5_affine, name=None)
-
-    sequences = tm.get_all_shortest_transformation_sequences(v1, v5, expected_intermediate_edge_keys=[scale_key])
-    assert_sequences_equivalent(
-        sequences,
-        [[cs1_to_cs2, cs2_to_cs3, cs3_to_cs5_scale], [cs1_to_cs4, cs4_to_cs3, cs3_to_cs5_scale]],
-    )
+    transforms: list[BaseTransformationEdge] = [
+        TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY),  # cs1_to_cs2
+        TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY),  # cs2_to_cs3
+        TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY),  # cs1_to_cs4
+        TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY),  # cs4_to_cs3
+        ScaleEdge(scale=np.array([2, 2]), input=CS_XY, output=CS_XY),  # cs3_to_cs5_scale
+        AffineEdge(linear=np.identity(2), translation=np.array([0, 0]), input=CS_XY, output=CS_XY),  # cs3_to_cs5_affine
+    ]
+    tm.add_edge(v1, v2, transforms[0], name=None)
+    tm.add_edge(v2, v3, transforms[1], name=None)
+    tm.add_edge(v1, v4, transforms[2], name=None)
+    tm.add_edge(v4, v3, transforms[3], name=None)
+    scale_key = tm.add_edge(v3, v5, transforms[4], name=None)
+    affine_key = tm.add_edge(v3, v5, transforms[5], name=None)
+    return tm, v1, v5, transforms, scale_key, affine_key
 
 
-def test_get_all_shortest_transformation_sequences_multiple_paths_multiple_edges_failure():
-    """Test getting all shortest transformation sequences, with multiple path and multiple edges between nodes."""
-    tm = TransformationGraph()
-    v1 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs1"))
-    v2 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs2"))
-    v3 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs3"))
-    v4 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs4"))
-    v5 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs5"))
+def test_shortest_paths_multiple_paths_multiple_edges_yields_every_combination():
+    """Parallel edges along a shortest path produce one EdgePath per combination of edges."""
+    tm, v1, v5, t, _, _ = _build_graph_with_parallel_edges()
+    cs1_to_cs2, cs2_to_cs3, cs1_to_cs4, cs4_to_cs3, scale, affine = t
 
-    tm.add_edge(v1, v2, TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY), name=None)
-    tm.add_edge(v2, v3, TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY), name=None)
-    tm.add_edge(v1, v4, TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY), name=None)
-    tm.add_edge(v4, v3, TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY), name=None)
-    tm.add_edge(v3, v5, ScaleEdge(scale=np.array([2, 2]), input=CS_XY, output=CS_XY), name=None)
-    tm.add_edge(
-        v3,
-        v5,
-        AffineEdge(linear=np.identity(2), translation=np.array([0, 0]), input=CS_XY, output=CS_XY),
-        name=None,
-    )
-
-    with pytest.raises(TransformationPathAmbiguousError, match="Transformation Path ambiguous from cs1 to cs5."):
-        tm.get_all_shortest_transformation_sequences(v1, v5)
-
-
-def test_get_all_transformation_sequences():
-    """Test getting all transformation sequences."""
-    tm = TransformationGraph()
-    v1 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs1"))
-    v2 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs2"))
-    v3 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs3"))
-    v4 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs4"))
-    cs1_to_cs2 = TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY)
-    cs2_to_cs3 = TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY)
-    cs3_to_cs4 = ScaleEdge(scale=np.array([2, 2]), input=CS_XY, output=CS_XY)
-    cs1_to_cs3 = TranslationEdge(translation=np.array([4.0, 6.0]), input=CS_XY, output=CS_XY)
-
-    tm.add_edge(v1, v2, cs1_to_cs2, name=None)
-    tm.add_edge(v2, v3, cs2_to_cs3, name=None)
-    tm.add_edge(v3, v4, cs3_to_cs4, name=None)
-    tm.add_edge(v1, v3, cs1_to_cs3, name=None)
-
-    sequences = tm.get_all_transformation_sequences(v1, v4)
-    assert_sequences_equivalent(sequences, [[cs1_to_cs2, cs2_to_cs3, cs3_to_cs4], [cs1_to_cs3, cs3_to_cs4]])
-
-
-def test_get_all_transformation_sequences_multiple_paths():
-    """Test getting all transformation sequences, with multiple path and multiple edges between nodes."""
-    tm = TransformationGraph()
-    v1 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs1"))
-    v2 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs2"))
-    v3 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs3"))
-    v4 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs4"))
-    cs1_to_cs2 = TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY)
-    cs2_to_cs3 = TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY)
-    cs1_to_cs4 = TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY)
-    cs4_to_cs3 = TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY)
-    cs1_to_cs3 = TranslationEdge(translation=np.array([4.0, 6.0]), input=CS_XY, output=CS_XY)
-
-    tm.add_edge(v1, v2, cs1_to_cs2, name=None)
-    tm.add_edge(v2, v3, cs2_to_cs3, name=None)
-    tm.add_edge(v1, v4, cs1_to_cs4, name=None)
-    tm.add_edge(v4, v3, cs4_to_cs3, name=None)
-    tm.add_edge(v1, v3, cs1_to_cs3, name=None)
-
-    sequences = tm.get_all_transformation_sequences(v1, v3)
-    assert_sequences_equivalent(sequences, [[cs1_to_cs2, cs2_to_cs3], [cs1_to_cs4, cs4_to_cs3], [cs1_to_cs3]])
-
-
-def test_get_all_transformation_sequences_multiple_paths_multiple_edges_success():
-    """Test getting all transformation sequences, with multiple paths and multiple edges between nodes."""
-    tm = TransformationGraph()
-    v1 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs1"))
-    v2 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs2"))
-    v3 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs3"))
-    v4 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs4"))
-    v5 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs5"))
-    cs1_to_cs2 = TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY)
-    cs2_to_cs3 = TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY)
-    cs1_to_cs4 = TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY)
-    cs4_to_cs3 = TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY)
-    cs1_to_cs3 = TranslationEdge(translation=np.array([4.0, 6.0]), input=CS_XY, output=CS_XY)
-    cs3_to_cs5_scale = ScaleEdge(scale=np.array([2, 2]), input=CS_XY, output=CS_XY)
-    cs3_to_cs5_affine = AffineEdge(linear=np.identity(2), translation=np.array([0, 0]), input=CS_XY, output=CS_XY)
-
-    tm.add_edge(v1, v2, cs1_to_cs2, name=None)
-    tm.add_edge(v2, v3, cs2_to_cs3, name=None)
-    tm.add_edge(v1, v4, cs1_to_cs4, name=None)
-    tm.add_edge(v4, v3, cs4_to_cs3, name=None)
-    tm.add_edge(v1, v3, cs1_to_cs3, name=None)
-    scale_key = tm.add_edge(v3, v5, cs3_to_cs5_scale, name=None)
-    tm.add_edge(v3, v5, cs3_to_cs5_affine, name=None)
-
-    sequences = tm.get_all_transformation_sequences(v1, v5, expected_intermediate_edge_keys=[scale_key])
-    assert_sequences_equivalent(
-        sequences,
+    assert_paths_equivalent(
+        tm.shortest_paths(v1, v5),
         [
-            [cs1_to_cs2, cs2_to_cs3, cs3_to_cs5_scale],
-            [cs1_to_cs4, cs4_to_cs3, cs3_to_cs5_scale],
-            [cs1_to_cs3, cs3_to_cs5_scale],
+            [cs1_to_cs2, cs2_to_cs3, scale],
+            [cs1_to_cs2, cs2_to_cs3, affine],
+            [cs1_to_cs4, cs4_to_cs3, scale],
+            [cs1_to_cs4, cs4_to_cs3, affine],
         ],
     )
 
 
-def test_get_all_transformation_sequences_multiple_paths_multiple_edges_no_edge_expected():
-    """Test getting all transformation sequences with multiple paths and multiple edges, no edge expected."""
-    tm = TransformationGraph()
-    v1 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs1"))
-    v2 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs2"))
-    v3 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs3"))
-    v4 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs4"))
-    v5 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs5"))
+def test_shortest_paths_multiple_paths_multiple_edges_filtered_by_edge_key():
+    """Filtering on an edge key disambiguates between parallel edges."""
+    tm, v1, v5, t, scale_key, _ = _build_graph_with_parallel_edges()
+    cs1_to_cs2, cs2_to_cs3, cs1_to_cs4, cs4_to_cs3, scale, _ = t
 
-    tm.add_edge(v1, v2, TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY), name=None)
-    tm.add_edge(v2, v3, TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY), name=None)
-    tm.add_edge(v1, v4, TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY), name=None)
-    tm.add_edge(v4, v3, TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY), name=None)
-    tm.add_edge(v1, v3, TranslationEdge(translation=np.array([4.0, 6.0]), input=CS_XY, output=CS_XY), name=None)
-    tm.add_edge(v3, v5, ScaleEdge(scale=np.array([2, 2]), input=CS_XY, output=CS_XY), name=None)
-    tm.add_edge(
-        v3,
-        v5,
-        AffineEdge(linear=np.identity(2), translation=np.array([0, 0]), input=CS_XY, output=CS_XY),
-        name=None,
+    paths = tm.shortest_paths(v1, v5).filter(lambda path, _g: any(e.key == scale_key for e in path.edges))
+    assert_paths_equivalent(paths, [[cs1_to_cs2, cs2_to_cs3, scale], [cs1_to_cs4, cs4_to_cs3, scale]])
+
+
+def test_edge_paths_map_respects_filters():
+    tm, v1, v5, _, scale_key, affine_key = _build_graph_with_parallel_edges()
+
+    def last_key(path: EdgePath) -> EdgeKey:
+        return path.edges[-1].key
+
+    last_keys = list(
+        tm.shortest_paths(v1, v5).filter(lambda path, _g: path.edges[-1].key == scale_key).map(last_key)
     )
-
-    expected_msg = "Transformation Path ambiguous from cs3 to cs5."
-    with pytest.raises(TransformationPathAmbiguousNoEdgeExpectedError, match=expected_msg):
-        tm.get_all_transformation_sequences(v1, v5)
+    assert last_keys == [scale_key, scale_key]
+    assert affine_key not in last_keys
 
 
-def test_get_all_transformation_sequences_multiple_paths_multiple_edges_multiple_expected():
-    """Test getting all transformation sequences with multiple paths and multiple edges, multiple edges expected."""
-    tm = TransformationGraph()
-    v1 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs1"))
-    v2 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs2"))
-    v3 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs3"))
-    v4 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs4"))
-    v5 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs5"))
-
-    tm.add_edge(v1, v2, TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY), name=None)
-    tm.add_edge(v2, v3, TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY), name=None)
-    tm.add_edge(v1, v4, TranslationEdge(translation=np.array([3.0, 4.0]), input=CS_XY, output=CS_XY), name=None)
-    tm.add_edge(v4, v3, TranslationEdge(translation=np.array([1.0, 2.0]), input=CS_XY, output=CS_XY), name=None)
-    tm.add_edge(v1, v3, TranslationEdge(translation=np.array([4.0, 6.0]), input=CS_XY, output=CS_XY), name=None)
-    scale_key = tm.add_edge(v3, v5, ScaleEdge(scale=np.array([2, 2]), input=CS_XY, output=CS_XY), name=None)
-    affine_key = tm.add_edge(
-        v3,
-        v5,
-        AffineEdge(linear=np.identity(2), translation=np.array([0, 0]), input=CS_XY, output=CS_XY),
-        name=None,
-    )
-
-    expected_msg = "Transformation Path ambiguous from cs3 to cs5."
-    with pytest.raises(TransformationPathAmbiguousMultipleEdgeExpectedError, match=expected_msg):
-        tm.get_all_transformation_sequences(v1, v5, expected_intermediate_edge_keys=[scale_key, affine_key])
-
-
-def test_get_all_transformation_sequences_no_path():
-    """Test getting all transformation sequences."""
-    tm = TransformationGraph()
-    v1 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs1"))
-    tm.add_vert(cs=CS_XY, provenance=UserCreated("cs2"))
-    tm.add_vert(cs=CS_XY, provenance=UserCreated("cs3"))
-    v4 = tm.add_vert(cs=CS_XY, provenance=UserCreated("cs4"))
-
-    with pytest.raises(TransformationPathNotFoundError, match="No transformation path found from cs1 to cs4"):
-        tm.get_all_shortest_transformation_sequences(v1, v4)
+def test_edges_map_respects_filters():
+    tm, _, v5, _, scale_key, _ = _build_graph_with_parallel_edges()
+    keys = list(tm.edges(to=v5).filter(lambda e, _g: e.key == scale_key).map(lambda e: e.key))
+    assert keys == [scale_key]
