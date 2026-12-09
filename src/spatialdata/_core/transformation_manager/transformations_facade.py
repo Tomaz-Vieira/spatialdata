@@ -1,6 +1,5 @@
 from __future__ import annotations
 from collections.abc import Mapping
-import contextlib
 from dataclasses import dataclass
 import itertools
 from typing import Any, Collection, Final, Literal, NewType, Sequence, cast
@@ -26,7 +25,6 @@ from spatialdata.transformations._graph import (
 )
 from spatialdata.transformations._graph.edges.ngff_aligned_edges import PointArray
 from spatialdata.transformations._graph.graph import AutoCreated, CsVert, Edge, Provenance
-from spatialdata._utils import disable_dask_tune_optimization
 
 IndexOrCoord = xr.DataArray | xri.RangeIndex | xri.PandasIndex
 
@@ -272,9 +270,8 @@ class Points:
                 out[ax_name] = foreign_coords[:, idx]
             return out
 
-        with disable_dask_tune_optimization() if self._dataframe.npartitions > 1 else contextlib.nullcontext(): # pyright: ignore [reportUnknownMemberType]
-            new_points_df = self._dataframe.map_partitions(transform_partition) # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
-            assert isinstance(new_points_df, dd.DataFrame)
+        new_points_df = self._dataframe.map_partitions(transform_partition) # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
+        assert isinstance(new_points_df, dd.DataFrame)
 
         return Points(
             feature_key=self.feature_key,
