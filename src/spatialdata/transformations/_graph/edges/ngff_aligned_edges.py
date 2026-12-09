@@ -53,7 +53,7 @@ class PointArray:
         return xr.DataArray(
             self.data,
             dims=dims,
-            coords={axes_dim_name: self.axes},
+            coords={axes_dim_name: list(self.axes)},
         )
 
     @classmethod

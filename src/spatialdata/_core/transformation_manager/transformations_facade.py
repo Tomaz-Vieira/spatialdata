@@ -12,8 +12,6 @@ import xarray.indexes as xri
 import numpy as np
 import pandas as pd
 import dask.dataframe as dd
-from dask.array.core import Array as DaskArray
-import dask.array as da
 from anndata import AnnData
 from geopandas import GeoDataFrame
 
@@ -235,7 +233,7 @@ class Points:
         for axis, extent in intrinsic_box.extents.items():
             column = cast(dd.Series, self._points[axis.name])
             start, stop = extent.to_start_stop(mode="increasing")
-            mask &= column.gte(start) & column.lte(stop) # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
+            mask &= column.ge(start) & column.le(stop) # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
             assert isinstance(mask, dd.Series)
 
         return mask
@@ -257,39 +255,26 @@ class Points:
         mask = self.inside_box_mask(intrinsic_box=intrinsic_box)
         return self.masked(mask)
 
-    def as_dask_point_array(self) -> PointArray:
-        coord_columns: list[DaskArray] = []
-        for ax in self.intrinsic.axes_names:
-            coord_column = self._points[ax].to_dask_array() # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
-            assert isinstance(coord_column, DaskArray)
-            coord_columns.append(coord_column)
-
-        concatenated_cols = da.concatenate(coord_columns, axis=1, allow_unknown_chunksizes=True) # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
-        assert isinstance(concatenated_cols, da.Array)
-
-        return PointArray(data=concatenated_cols, axes=self.intrinsic.axes, axes_dim_index=1)
-
     # FIXME: accept any transforms
     def transformed(self, *, intrinsic_to_foreign: AffineEdge) -> Points:
         assert self.intrinsic == intrinsic_to_foreign.input
 
-        # Dask's expression optimizer can collapse partitions at compute time, making the partition
-        # structure inside vs. outside a disable_dask_tune_optimization() context inconsistent. To avoid
-        # index-alignment failures (e.g. "cannot reindex on an axis with duplicate labels" from parquet
-        # files that each start their index at 0) and length-mismatch errors, we materialise the non-axis
-        # columns and compute the axis arrays inside a single context where the partition structure is
-        # stable, then do plain pandas operations and re-wrap with dd.from_delayed (not dd.from_pandas,
-        # which sorts by index and would scramble rows for non-monotonic or duplicate indices).
-        with disable_dask_tune_optimization() if self._points.npartitions > 1 else contextlib.nullcontext(): # pyright: ignore [reportUnknownMemberType]
-            intrinsic_points = self.as_dask_point_array()
-            foreign_points_array = intrinsic_to_foreign.transform_labeled_points(intrinsic_points)
-            # Compute non-axis columns while the partition structure is still stable; preserves original index.
-            new_points_df = self._points.drop(columns=self.intrinsic.axes_names) # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
-            assert isinstance(new_points_df, dd.DataFrame)
+        input_axes_names = list(intrinsic_to_foreign.input.axes_names)
+        output_axes_names = list(intrinsic_to_foreign.output.axes_names)
 
-        foreign_points = foreign_points_array.as_xarray(points_dim_name="points", axes_dim_name="axes")
-        for ax in intrinsic_to_foreign.output.axes:
-            new_points_df[ax.name] = foreign_points.sel(indexers={"axes": ax}) # pyright: ignore [reportUnknownMemberType]
+        # Transform each partition independently with plain pandas/numpy. This keeps the original index and
+        # partition structure, so no index realignment is needed (which would fail e.g. for parquet files whose
+        # partitions each start their index at 0) and masks derived from the result line up with `self`.
+        def transform_partition(partition: pd.DataFrame) -> pd.DataFrame:
+            foreign_coords = intrinsic_to_foreign.transform_points(partition[input_axes_names].to_numpy(dtype=float))
+            out = partition.drop(columns=input_axes_names)
+            for idx, ax_name in enumerate(output_axes_names):
+                out[ax_name] = foreign_coords[:, idx]
+            return out
+
+        with disable_dask_tune_optimization() if self._points.npartitions > 1 else contextlib.nullcontext(): # pyright: ignore [reportUnknownMemberType]
+            new_points_df = self._points.map_partitions(transform_partition) # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
+            assert isinstance(new_points_df, dd.DataFrame)
 
         return Points(
             feature_key=self.feature_key,
