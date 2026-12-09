@@ -8,7 +8,9 @@ import warnings
 
 import xarray as xr
 import xarray.indexes as xri
+import numba as nb
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 import dask.dataframe as dd
 from anndata import AnnData
@@ -21,6 +23,7 @@ from spatialdata.transformations._graph import (
     Axis,
     BaseTransformationEdge,
     CoordSystem,
+    IdentityEdge,
     TransformationGraph,
 )
 from spatialdata.transformations._graph.edges.ngff_aligned_edges import PointArray
@@ -175,6 +178,62 @@ class Label:
         return Label(self._raster.box_sel(intrinsic_box=intrinsic_box))
 
 
+@nb.njit(cache=True)
+def _inside_box_kernel[T: np.number[Any]](
+    columns: tuple[npt.NDArray[T], ...],  # one 1-D array per input axis of `affine`, all with the same dtype
+    affine: npt.NDArray[np.float64],  # (n_out_axes, n_in_axes + 1); last column is the translation
+    starts: tuple[float, ...],  # inclusive lower bound per output axis of `affine`
+    stops: tuple[float, ...],  # inclusive upper bound per output axis of `affine`
+) -> npt.NDArray[np.bool_]:
+    """Mask of the rows that, after the affine transform, lie inside the (inclusive) box.
+
+    Each row is transformed and compared to the box in the same loop iteration, so no transformed points are stored.
+    For a plain box selection, pass the identity matrix. This is as fast as reading the columns directly, since the
+    kernel is limited by memory bandwidth. The only difference: an infinite coordinate makes the row's other
+    coordinates NaN (`0.0 * inf`), so such a row is never inside, even if the box is unbounded.
+
+    `columns` must be a tuple of arrays with the same dtype, so that numba sees a `UniTuple` and can index it with a
+    runtime index. `starts` and `stops` are tuples rather than arrays, so that their length is part of the numba type:
+    each compiled version has a fixed number of axes, which lets LLVM unroll the inner loops.
+    """
+    n_rows = columns[0].shape[0]
+    out = np.empty(n_rows, dtype=np.bool_)
+    for i in range(n_rows):
+        inside = True
+        for j in range(len(starts)):
+            v = affine[j, -1]
+            for k in range(len(columns)):
+                v += affine[j, k] * columns[k][i]
+            # Bitwise `&` and no early break: no branches, so LLVM can vectorize the row loop.
+            # Inclusive bounds, and NaN gives False, same as `ge`/`le`.
+            inside &= (starts[j] <= v) & (v <= stops[j])
+        out[i] = inside
+    return out
+
+
+def _readonly_view[T: np.generic](arr: npt.NDArray[T]) -> npt.NDArray[T]:
+    """A read-only view of `arr`, without copying.
+
+    Numba treats read-only and writable arrays as different types. pandas (copy-on-write) can return a mix of both for
+    the columns of one partition. A mix would make the tuple passed to the kernels non-uniform, and then it cannot be
+    indexed with a runtime index.
+    """
+    view = arr.view()
+    view.flags.writeable = False
+    return view
+
+
+def _kernel_columns(partition: pd.DataFrame, axes_names: Sequence[str]) -> tuple[npt.NDArray[np.number[Any]], ...]:
+    """The axis columns of `partition`, in the form the numba kernels need.
+
+    The columns are converted to one common dtype so numba gets a uniform tuple. Columns that already have that dtype
+    are not copied (the usual all-float64 case copies nothing).
+    """
+    arrays: list[npt.NDArray[np.number[Any]]] = [partition[name].to_numpy() for name in axes_names]
+    common = np.result_type(*arrays)
+    return tuple(_readonly_view(arr.astype(common, copy=False)) for arr in arrays)
+
+
 class Points:
     def __init__(
         self,
@@ -236,6 +295,35 @@ class Points:
 
         return mask
 
+    def inside_box_mask_njit(self, *, intrinsic_box: AxisAlignedBoundingBox) -> dd.Series:
+        """Same as `inside_box_mask`, but computes each partition's mask with a single numba kernel."""
+        identity = IdentityEdge(name=None, input=self.intrinsic, output=self.intrinsic).to_affine()
+        return self.inside_foreign_box_mask_njit(foreign_box=intrinsic_box, intrinsic_to_foreign=identity)
+
+    def inside_foreign_box_mask_njit(
+        self, *, foreign_box: AxisAlignedBoundingBox, intrinsic_to_foreign: AffineEdge
+    ) -> dd.Series:
+        """Mask of the points that lie inside `foreign_box` once transformed by `intrinsic_to_foreign`.
+
+        Each point is transformed and compared to the box in the same numba loop iteration (see `_inside_box_kernel`).
+        """
+        assert intrinsic_to_foreign.input == self.intrinsic
+        assert set(intrinsic_to_foreign.output.axes) == set(foreign_box.extents.keys())
+
+        # The matrix rows follow the output axes and its columns the input axes, so the box bounds are listed in output
+        # axis order and the point columns are read in input axis order.
+        affine = np.ascontiguousarray(intrinsic_to_foreign.affine, dtype=np.float64)
+        starts, stops = foreign_box.to_start_stop(intrinsic_to_foreign.output.axes)
+        input_axes_names = list(intrinsic_to_foreign.input.axes_names)
+
+        def partition_mask(partition: pd.DataFrame) -> pd.Series:
+            mask = _inside_box_kernel(_kernel_columns(partition, input_axes_names), affine, starts, stops)
+            return pd.Series(mask, index=partition.index, name="mask")
+
+        filtered = self._dataframe.map_partitions(partition_mask, meta=pd.Series(dtype=bool, name="mask")) # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
+        assert isinstance(filtered, dd.Series)
+        return filtered
+
     def masked(self, mask: dd.Series) -> Points:
         assert mask.dtype == np.bool # pyright: ignore [reportUnknownMemberType]
         masked_points = self._dataframe.loc[mask] # pyright: ignore [reportUnknownVariableType]
@@ -252,6 +340,12 @@ class Points:
 
         mask = self.inside_box_mask(intrinsic_box=intrinsic_box)
         return self.masked(mask)
+
+    def box_sel_njit(self, *, intrinsic_box: AxisAlignedBoundingBox) -> Points:
+        """Same as `box_sel`, but uses `inside_box_mask_njit`."""
+        assert set(self.intrinsic.axes) == set(ax for ax in intrinsic_box.extents.keys())
+
+        return self.masked(self.inside_box_mask_njit(intrinsic_box=intrinsic_box))
 
     # FIXME: accept any transforms
     def transformed(self, *, intrinsic_to_foreign: AffineEdge) -> Points:
@@ -299,6 +393,14 @@ class Points:
         foreign_pre_filtered = intrinsic_pre_filtered.transformed(intrinsic_to_foreign=intrinsic_to_foreign)
         mask = foreign_pre_filtered.inside_box_mask(intrinsic_box=foreign_box)
         return intrinsic_pre_filtered.masked(mask)
+
+    def foreign_box_sel_njit(self, *, foreign_box: AxisAlignedBoundingBox, intrinsic_to_foreign: AffineEdge) -> Points:
+        """Same as `foreign_box_sel`, but in one pass: each point is transformed and checked in a numba kernel.
+
+        Unlike `foreign_box_sel`, this needs no inverse, so it also works for non-invertible transforms.
+        """
+        mask = self.inside_foreign_box_mask_njit(foreign_box=foreign_box, intrinsic_to_foreign=intrinsic_to_foreign)
+        return self.masked(mask)
 
 
 class Shape:
@@ -474,28 +576,36 @@ class Extent:
 class AxisAlignedBoundingBox:
     extents: Mapping[Axis, Extent]
 
-    def to_start_stop(self) -> tuple[Sequence[float], Sequence[float]]:
+    def to_start_stop(self, order: Sequence[Axis]) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        """The inclusive (starts, stops), in the order of `order`.
+
+        The bounds are always `float`, even if the extents hold ints, so that numba sees uniform tuples.
+        """
+        assert set(order) == set(self.extents.keys())
+
         start: list[float] = []
         stop: list[float] = []
-        for _, ext in self.extents.items():
+        for axis in order:
+            ext = self.extents[axis]
             sta, sto = ext.to_start_stop(mode="increasing")
-            start.append(sta)
-            stop.append(sto)
-        return start, stop
+            start.append(float(sta))
+            stop.append(float(sto))
+        return tuple(start), tuple(stop)
 
-    def box_corners(self) -> PointArray:
-        minimum, maximum = self.to_start_stop()
+    def box_corners(self, order: Sequence[Axis]) -> PointArray:
+        minimum, maximum = self.to_start_stop(order)
         box_corners = list(itertools.product(*zip(minimum, maximum)))
         return PointArray(
             data=np.asarray(box_corners),
-            axes=list(self.extents.keys()),
+            axes=list(order),
             axes_dim_index=1,
         )
 
     def transformed(self, transf: BaseTransformationEdge) -> AxisAlignedBoundingBox:
         assert set(self.extents.keys()) == set(transf.input.axes)
 
-        box_corners = self.box_corners()
+        input_axis_order = transf.input.axes
+        box_corners = self.box_corners(input_axis_order)
         affine = transf.to_affine() # FIXME: just apply the transform directly
         transformed_corners = affine.transform_labeled_points(box_corners)
         transformed_corners_xa = transformed_corners.as_xarray(points_dim_name="points", axes_dim_name="axes")

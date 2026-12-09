@@ -186,6 +186,7 @@ class AffineEdge(BaseTransformationEdge):
 
     linear: Final[xr.DataArray]
     translation: Final[xr.DataArray]
+    affine: Final[ArrayLike]
 
     def __init__(
         self,
@@ -251,6 +252,7 @@ class AffineEdge(BaseTransformationEdge):
         self.affine[:-1, :-1] = self.linear
         self.affine[:-1, -1] = self.translation
         self.affine[-1, -1] = 1
+        self.affine.flags.writeable = False
 
         super().__init__(input=input, output=output, name=name)
 
