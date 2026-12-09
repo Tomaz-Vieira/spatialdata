@@ -180,12 +180,12 @@ class Label:
 class Points:
     def __init__(
         self,
-        points: dd.DataFrame,
+        dataframe: dd.DataFrame,
         intrinisc: CoordSystem,
         feature_key: str | None,
         instance_key: str | None,
     ) -> None:
-        self._points: Final[dd.DataFrame] = points
+        self._dataframe: Final[dd.DataFrame] = dataframe
         self.intrinsic: Final[CoordSystem] = intrinisc
         self.feature_key: Final[str | None] = feature_key
         self.instance_key: Final[str | None] = instance_key
@@ -193,7 +193,7 @@ class Points:
 
     @property
     def dtype(self) -> np.dtype[Any]:
-        return self._points.index.dtype # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
+        return self._dataframe.index.dtype # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
 
     @classmethod
     def parse(
@@ -222,16 +222,16 @@ class Points:
             raise ValueError(f"feature key '{feature_key}' is not a name of any column")
         if instance_key is not None and instance_key not in column_names:
             raise ValueError(f"instance key '{instance_key}' is not a name of any column")
-        return Points(points=data, intrinisc=intrinsic, feature_key=feature_key, instance_key=instance_key)
+        return Points(dataframe=data, intrinisc=intrinsic, feature_key=feature_key, instance_key=instance_key)
 
     def inside_box_mask(self, *, intrinsic_box: AxisAlignedBoundingBox) -> dd.Series:
         assert set(self.intrinsic.axes) == set(intrinsic_box.extents.keys())
 
-        mask = self._points.assign(**{"mask": True})["mask"] # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
+        mask = self._dataframe.assign(**{"mask": True})["mask"] # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
         assert isinstance(mask, dd.Series)
 
         for axis, extent in intrinsic_box.extents.items():
-            column = cast(dd.Series, self._points[axis.name])
+            column = cast(dd.Series, self._dataframe[axis.name])
             start, stop = extent.to_start_stop(mode="increasing")
             mask &= column.ge(start) & column.le(stop) # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
             assert isinstance(mask, dd.Series)
@@ -240,13 +240,13 @@ class Points:
 
     def masked(self, mask: dd.Series) -> Points:
         assert mask.dtype == np.bool # pyright: ignore [reportUnknownMemberType]
-        masked_points = self._points[mask] # pyright: ignore [reportUnknownVariableType]
+        masked_points = self._dataframe.loc[mask] # pyright: ignore [reportUnknownVariableType]
         assert isinstance(masked_points, dd.DataFrame)
         return Points(
             feature_key=self.feature_key,
             instance_key=self.instance_key,
             intrinisc=self.intrinsic,
-            points=masked_points
+            dataframe=masked_points
         )
 
     def box_sel(self, *, intrinsic_box: AxisAlignedBoundingBox) -> Points:
@@ -272,15 +272,15 @@ class Points:
                 out[ax_name] = foreign_coords[:, idx]
             return out
 
-        with disable_dask_tune_optimization() if self._points.npartitions > 1 else contextlib.nullcontext(): # pyright: ignore [reportUnknownMemberType]
-            new_points_df = self._points.map_partitions(transform_partition) # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
+        with disable_dask_tune_optimization() if self._dataframe.npartitions > 1 else contextlib.nullcontext(): # pyright: ignore [reportUnknownMemberType]
+            new_points_df = self._dataframe.map_partitions(transform_partition) # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
             assert isinstance(new_points_df, dd.DataFrame)
 
         return Points(
             feature_key=self.feature_key,
             instance_key=self.instance_key,
             intrinisc=intrinsic_to_foreign.output,
-            points=new_points_df,
+            dataframe=new_points_df,
         )
 
 

@@ -75,7 +75,7 @@ def _box(y: tuple[float, float], x: tuple[float, float]) -> AxisAlignedBoundingB
 
 
 def _computed(points: Points) -> pd.DataFrame:
-    return _compute_df(points._points)
+    return _compute_df(points._dataframe)
 
 
 def _ids(points: Points) -> list[int]:
