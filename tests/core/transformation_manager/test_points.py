@@ -70,16 +70,8 @@ def _make_points(df: pd.DataFrame, *, npartitions: int, cs: CoordSystem = CS_YX)
     return Points.parse(_to_dask(df, npartitions=npartitions), cs, feature_key="gene", instance_key="cell")
 
 
-def _box(y: tuple[float, float], x: tuple[float, float]) -> AxisAlignedBoundingBox:
-    return AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(*y), X: Extent.from_min_max(*x)})
-
-
-def _computed(points: Points) -> pd.DataFrame:
-    return _compute_df(points._dataframe)
-
-
 def _ids(points: Points) -> list[int]:
-    return _computed(points)["id"].to_list()
+    return _compute_df(points._dataframe)["id"].to_list()
 
 
 def _rows(df: pd.DataFrame, ids: Sequence[int]) -> pd.DataFrame:
@@ -90,10 +82,6 @@ def _rotation_linear(degrees: float) -> np.ndarray:
     theta = math.radians(degrees)
     c, s = math.cos(theta), math.sin(theta)
     return np.array([[c, -s], [s, c]])
-
-
-def _foreign_cs() -> CoordSystem:
-    return CoordSystem.create_dummy(axes=(Y, X))
 
 
 # ---------------------------------------------------------------------------------------------------------------- parse
@@ -130,11 +118,12 @@ def test_inside_box_mask(npartitions: int) -> None:
     df = _example_df()
     points = _make_points(df, npartitions=npartitions)
 
-    mask = points.inside_box_mask(intrinsic_box=_box(y=(2, 5), x=(2, 5))).compute()  # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
+    box = AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(2, 5), X: Extent.from_min_max(2, 5)})
+    mask = points.inside_box_mask(intrinsic_box=box).compute()  # pyright: ignore [reportUnknownMemberType, reportUnknownVariableType]
     assert isinstance(mask, pd.Series)
 
     assert mask.dtype == np.bool_
-    #                          ids:  0      1      2      3     4     5     6      7      8     9      10     11
+    #                     ids:  0      1      2      3     4     5     6      7      8     9      10     11
     assert mask.to_list() == [False, False, False, True, True, True, False, False, True, False, False, False]
     pd.testing.assert_index_equal(mask.index, df.index)
 
@@ -144,12 +133,14 @@ def test_box_sel_keeps_expected_rows_and_metadata(npartitions: int) -> None:
     df = _example_df()
     points = _make_points(df, npartitions=npartitions)
 
-    selected = points.box_sel(intrinsic_box=_box(y=(2, 5), x=(2, 5)))
+    selected = points.box_sel(
+        intrinsic_box=AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(2, 5), X: Extent.from_min_max(2, 5)})
+    )
 
     assert selected.intrinsic == points.intrinsic
     assert selected.feature_key == "gene"
     assert selected.instance_key == "cell"
-    pd.testing.assert_frame_equal(_computed(selected), _rows(df, [3, 4, 5, 8]))
+    pd.testing.assert_frame_equal(_compute_df(selected._dataframe), _rows(df, [3, 4, 5, 8]))
 
 
 @NPARTITIONS
@@ -157,7 +148,11 @@ def test_box_sel_bounds_are_inclusive(npartitions: int) -> None:
     points = _make_points(_example_df(), npartitions=npartitions)
 
     # point 3 (2, 2) is on the box's corner, point 5 (3, 4) is on its opposite corner; point 4 (2, 5) is just outside
-    assert _ids(points.box_sel(intrinsic_box=_box(y=(2, 3), x=(2, 4)))) == [3, 5]
+    assert _ids(
+        points.box_sel(
+            intrinsic_box=AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(2, 3), X: Extent.from_min_max(2, 4)})
+        )
+    ) == [3, 5]
 
 
 def test_box_sel_axis_order_does_not_matter() -> None:
@@ -173,14 +168,24 @@ def test_box_sel_axis_order_does_not_matter() -> None:
 def test_box_sel_with_coord_system_axis_order_different_from_columns() -> None:
     points = _make_points(_example_df(), npartitions=2, cs=CS_XY)  # columns are stored as y, x
 
-    assert _ids(points.box_sel(intrinsic_box=_box(y=(0, 1), x=(8, 9)))) == [1]
+    assert _ids(
+        points.box_sel(
+            intrinsic_box=AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(0, 1), X: Extent.from_min_max(8, 9)})
+        )
+    ) == [1]
 
 
 @NPARTITIONS
 def test_box_sel_partially_outside_is_clipped(npartitions: int) -> None:
     points = _make_points(_example_df(), npartitions=npartitions)
 
-    assert _ids(points.box_sel(intrinsic_box=_box(y=(-50, 1), x=(3.5, 50)))) == [1, 2]
+    assert _ids(
+        points.box_sel(
+            intrinsic_box=AxisAlignedBoundingBox(
+                extents={Y: Extent.from_min_max(-50, 1), X: Extent.from_min_max(3.5, 50)}
+            )
+        )
+    ) == [1, 2]
 
 
 @NPARTITIONS
@@ -188,7 +193,13 @@ def test_box_sel_fully_outside_is_empty(npartitions: int) -> None:
     df = _example_df()
     points = _make_points(df, npartitions=npartitions)
 
-    selected = _computed(points.box_sel(intrinsic_box=_box(y=(100, 110), x=(100, 110))))
+    selected = _compute_df(
+        points.box_sel(
+            intrinsic_box=AxisAlignedBoundingBox(
+                extents={Y: Extent.from_min_max(100, 110), X: Extent.from_min_max(100, 110)}
+            )
+        )._dataframe
+    )
 
     assert len(selected) == 0
     assert list(selected.columns) == list(df.columns)
@@ -206,9 +217,13 @@ def test_box_sel_does_not_modify_original() -> None:
     df = _example_df()
     points = _make_points(df, npartitions=3)
 
-    _ = _computed(points.box_sel(intrinsic_box=_box(y=(2, 5), x=(2, 5))))
+    _ = _compute_df(
+        points.box_sel(
+            intrinsic_box=AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(2, 5), X: Extent.from_min_max(2, 5)})
+        )._dataframe
+    )
 
-    pd.testing.assert_frame_equal(_computed(points), df)
+    pd.testing.assert_frame_equal(_compute_df(points._dataframe), df)
 
 
 # --------------------------------------------------------------------------------------------------------- transformed
@@ -228,11 +243,11 @@ def test_box_sel_does_not_modify_original() -> None:
 def test_transformed_applies_affine(linear: np.ndarray, translation: np.ndarray, npartitions: int) -> None:
     df = _example_df()
     points = _make_points(df, npartitions=npartitions)
-    cs_out = _foreign_cs()
+    cs_out = CoordSystem.create_dummy(axes=(Y, X))
     affine = AffineEdge(linear=linear, translation=translation, input=CS_YX, output=cs_out)
 
     transformed = points.transformed(intrinsic_to_foreign=affine)
-    result = _computed(transformed)
+    result = _compute_df(transformed._dataframe)
 
     assert transformed.intrinsic == cs_out
     assert transformed.feature_key == "gene"
@@ -249,7 +264,7 @@ def test_transformed_with_coord_system_axis_order_different_from_columns() -> No
     # x' = 2x, y' = y + 100, expressed in (x, y) order
     affine = AffineEdge(linear=np.diag([2.0, 1.0]), translation=np.array([0.0, 100.0]), input=CS_XY, output=CS_XY)
 
-    result = _computed(points.transformed(intrinsic_to_foreign=affine))
+    result = _compute_df(points.transformed(intrinsic_to_foreign=affine)._dataframe)
 
     np.testing.assert_allclose(result["x"].to_numpy(), 2 * df["x"].to_numpy())
     np.testing.assert_allclose(result["y"].to_numpy(), df["y"].to_numpy() + 100)
@@ -265,7 +280,7 @@ def test_transformed_with_duplicate_index_across_partitions() -> None:
     linear, translation = _rotation_linear(30), np.array([3.0, 4.0])
     affine = AffineEdge(linear=linear, translation=translation, input=CS_YX, output=CS_YX)
 
-    result = _computed(points.transformed(intrinsic_to_foreign=affine))
+    result = _compute_df(points.transformed(intrinsic_to_foreign=affine)._dataframe)
 
     np.testing.assert_allclose(result[["y", "x"]].to_numpy(), df[["y", "x"]].to_numpy() @ linear.T + translation)
     assert result["id"].to_list() == df["id"].to_list()
@@ -287,24 +302,46 @@ def test_foreign_box_sel_axis_aligned_matches_box_sel(npartitions: int) -> None:
     df = _example_df()
     points = _make_points(df, npartitions=npartitions)
     affine = AffineEdge(
-        linear=np.diag([2.0, 0.5]), translation=np.array([10.0, 20.0]), input=CS_YX, output=_foreign_cs()
+        linear=np.diag([2.0, 0.5]),
+        translation=np.array([10.0, 20.0]),
+        input=CS_YX,
+        output=CoordSystem.create_dummy(axes=(Y, X)),
     )
 
     # y: ([14, 20] - 10) / 2 -> [2, 5];  x: ([21, 22.5] - 20) / 0.5 -> [2, 5]
-    selected = points.foreign_box_sel(foreign_box=_box(y=(14, 20), x=(21, 22.5)), intrinsic_to_foreign=affine)
+    selected = points.foreign_box_sel(
+        foreign_box=AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(14, 20), X: Extent.from_min_max(21, 22.5)}),
+        intrinsic_to_foreign=affine,
+    )
 
     # coordinates are still the intrinsic ones
     assert selected.intrinsic == CS_YX
-    pd.testing.assert_frame_equal(_computed(selected), _rows(df, [3, 4, 5, 8]))
+    pd.testing.assert_frame_equal(_compute_df(selected._dataframe), _rows(df, [3, 4, 5, 8]))
 
 
 @pytest.mark.parametrize(
     ("linear", "foreign_box", "expected_ids"),
     [
-        (_rotation_linear(30), _box(y=(1.5, 6.5), x=(1.5, 7)), [2, 4, 5, 6, 8]),
-        (_rotation_linear(90) @ np.diag([1.0, 2.0]), _box(y=(-9.25, -4.25), x=(0.25, 5.75)), [5, 8]),
-        (np.array([[1.0, 0.7], [0.0, 1.0]]), _box(y=(7.75, 12.75), x=(0.25, 5.75)), [4, 5, 6, 8]),
-        (np.array([[-1.0, 0.0], [0.4, 1.0]]), _box(y=(-4.5, 0.5), x=(2, 7.5)), [5, 6, 8]),
+        (
+            _rotation_linear(30),
+            AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(1.5, 6.5), X: Extent.from_min_max(1.5, 7)}),
+            [2, 4, 5, 6, 8],
+        ),
+        (
+            _rotation_linear(90) @ np.diag([1.0, 2.0]),
+            AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(-9.25, -4.25), X: Extent.from_min_max(0.25, 5.75)}),
+            [5, 8],
+        ),
+        (
+            np.array([[1.0, 0.7], [0.0, 1.0]]),
+            AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(7.75, 12.75), X: Extent.from_min_max(0.25, 5.75)}),
+            [4, 5, 6, 8],
+        ),
+        (
+            np.array([[-1.0, 0.0], [0.4, 1.0]]),
+            AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(-4.5, 0.5), X: Extent.from_min_max(2, 7.5)}),
+            [5, 6, 8],
+        ),
     ],
     ids=["rotation_30", "rotation_90_scaled", "shear", "reflection_shear"],
 )
@@ -315,7 +352,9 @@ def test_foreign_box_sel_non_axis_aligned(
     df = _example_df()
     points = _make_points(df, npartitions=npartitions)
     translation = np.array([3.0, -2.0])
-    affine = AffineEdge(linear=linear, translation=translation, input=CS_YX, output=_foreign_cs())
+    affine = AffineEdge(
+        linear=linear, translation=translation, input=CS_YX, output=CoordSystem.create_dummy(axes=(Y, X))
+    )
 
     selected = points.foreign_box_sel(foreign_box=foreign_box, intrinsic_to_foreign=affine)
 
@@ -326,14 +365,14 @@ def test_foreign_box_sel_non_axis_aligned(
     assert np.flatnonzero(in_box).tolist() == expected_ids
 
     assert selected.intrinsic == CS_YX
-    pd.testing.assert_frame_equal(_computed(selected), _rows(df, expected_ids))
+    pd.testing.assert_frame_equal(_compute_df(selected._dataframe), _rows(df, expected_ids))
 
 
 def test_foreign_box_sel_rotation_excludes_points_inside_intrinsic_bounding_box() -> None:
     """The intrinsic AABB of a rotated box contains extra points; they must be removed by the second filter."""
     points = _make_points(_example_df(), npartitions=3)
-    affine = AffineEdge(linear=_rotation_linear(45), input=CS_YX, output=_foreign_cs())
-    foreign_box = _box(y=(-1.5, 1.5), x=(3, 8))
+    affine = AffineEdge(linear=_rotation_linear(45), input=CS_YX, output=CoordSystem.create_dummy(axes=(Y, X)))
+    foreign_box = AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(-1.5, 1.5), X: Extent.from_min_max(3, 8)})
     inverse = affine.inverse()
     assert inverse is not None
 
@@ -345,13 +384,18 @@ def test_foreign_box_sel_rotation_excludes_points_inside_intrinsic_bounding_box(
 def test_foreign_box_sel_after_filtering(npartitions: int) -> None:
     """Chained selections leave gaps in the index; the second (rotated) selection must still be row-aligned."""
     df = _example_df()
-    points = _make_points(df, npartitions=npartitions).box_sel(intrinsic_box=_box(y=(1, 9), x=(0, 8)))
+    points = _make_points(df, npartitions=npartitions).box_sel(
+        intrinsic_box=AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(1, 9), X: Extent.from_min_max(0, 8)})
+    )
     assert _ids(points) == [2, 3, 4, 5, 6, 7, 8, 9, 10]
-    affine = AffineEdge(linear=_rotation_linear(30), input=CS_YX, output=_foreign_cs())
+    affine = AffineEdge(linear=_rotation_linear(30), input=CS_YX, output=CoordSystem.create_dummy(axes=(Y, X)))
 
-    selected = points.foreign_box_sel(foreign_box=_box(y=(-1, 4), x=(2, 7)), intrinsic_to_foreign=affine)
+    selected = points.foreign_box_sel(
+        foreign_box=AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(-1, 4), X: Extent.from_min_max(2, 7)}),
+        intrinsic_to_foreign=affine,
+    )
 
-    pd.testing.assert_frame_equal(_computed(selected), _rows(df, [3, 4, 5, 7, 8]))
+    pd.testing.assert_frame_equal(_compute_df(selected._dataframe), _rows(df, [3, 4, 5, 7, 8]))
 
 
 def test_foreign_box_sel_non_invertible_fails() -> None:
@@ -359,7 +403,10 @@ def test_foreign_box_sel_non_invertible_fails() -> None:
     affine = AffineEdge(linear=np.array([[1.0, 1.0], [1.0, 1.0]]), input=CS_YX, output=CS_YX)
 
     with pytest.raises(ValueError, match="not invertible"), pytest.warns(RuntimeWarning, match="condition number"):
-        _ = points.foreign_box_sel(foreign_box=_box(y=(0, 1), x=(0, 1)), intrinsic_to_foreign=affine)
+        _ = points.foreign_box_sel(
+            foreign_box=AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(0, 1), X: Extent.from_min_max(0, 1)}),
+            intrinsic_to_foreign=affine,
+        )
 
 
 # ------------------------------------------------------------------------------------------------ bounding_box_query
@@ -391,6 +438,9 @@ def test_bounding_box_query_crops_points(
             )
 
     # intrinsic box: y in [1.5, 4], x in [2.5, 5.5]
-    queried = sdata.bounding_box_query(global_cs, _box(y=(101.5, 104), x=(202.5, 205.5)))
+    queried = sdata.bounding_box_query(
+        global_cs,
+        AxisAlignedBoundingBox(extents={Y: Extent.from_min_max(101.5, 104), X: Extent.from_min_max(202.5, 205.5)}),
+    )
 
-    pd.testing.assert_frame_equal(_computed(queried._points[key]), _rows(df, [4, 5]))
+    pd.testing.assert_frame_equal(_compute_df(queried._points[key]._dataframe), _rows(df, [4, 5]))
