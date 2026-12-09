@@ -667,7 +667,6 @@ class SpatialDataCore:
 
     def remove_transformation(self, transformation: Edge) -> None:
         self._graph.remove_transformation(transformation)
-        self._graph.verts().auto_created().isolated().drop()
 
     def remove_all_outgoing_transformations(self, *, origin: CsVert) -> None:
         self._graph.assert_coordinate_system_exists(origin)
