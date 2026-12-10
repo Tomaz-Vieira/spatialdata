@@ -1,3 +1,5 @@
+# pyright: reportPrivateUsage=false
+
 """Benchmark Points.box_sel (dask ops) vs Points.box_sel_njit (numba kernel per partition).
 
 This is a standalone script, not an asv benchmark (it defines no `time_*` functions). Run it from the repo root with
@@ -6,6 +8,7 @@ the JIT enabled:
     python benchmarks/benchmark_box_sel.py                  # everything
     python benchmarks/benchmark_box_sel.py --foreign-only   # only foreign_box_sel
 """
+
 
 from __future__ import annotations
 
@@ -38,7 +41,7 @@ REPEATS = 5
 
 
 @nb.njit(cache=True)
-def _direct_kernel[T: np.number[Any]](
+def _inside_box_kernel__no_branch[T: np.number[Any]](
     columns: tuple[npt.NDArray[T], ...], starts: tuple[float, ...], stops: tuple[float, ...]
 ) -> npt.NDArray[np.bool_]:
     n_rows = columns[0].shape[0]
@@ -52,9 +55,9 @@ def _direct_kernel[T: np.number[Any]](
     return out
 
 
-# Same as _direct_kernel but with an early break, which prevents SIMD vectorization.
+# Same as _inside_box_kernel__no_branch but with an early break, which prevents SIMD vectorization.
 @nb.njit(cache=True)
-def _direct_kernel_branchy[T: np.number[Any]](
+def _inside_box_kernel__branchy[T: np.number[Any]](
     columns: tuple[npt.NDArray[T], ...], starts: tuple[float, ...], stops: tuple[float, ...]
 ) -> npt.NDArray[np.bool_]:
     n_rows = columns[0].shape[0]
@@ -70,7 +73,7 @@ def _direct_kernel_branchy[T: np.number[Any]](
     return out
 
 
-_inside_box_kernel_nogil = nb.njit(cache=True, nogil=True)(tf._inside_box_kernel.py_func)
+_inside_box_kernel_nogil = nb.njit(cache=True, nogil=True)(tf._inside_box_kernel.py_func) # pyright: ignore [reportPrivateUsage]
 
 
 def _identity(ndim: int) -> npt.NDArray[np.float64]:
@@ -79,16 +82,16 @@ def _identity(ndim: int) -> npt.NDArray[np.float64]:
 
 # name -> (columns, starts, stops) -> mask
 KERNELS: dict[str, Callable[[tuple[npt.NDArray[np.float64], ...], tuple[float, ...], tuple[float, ...]], Any]] = {
-    "identity_affine": lambda c, s, t: tf._inside_box_kernel(c, _identity(len(c)), s, t),
-    "direct": _direct_kernel,
-    "direct_branchy": _direct_kernel_branchy,
+    "identity_affine": lambda c, s, t: tf._inside_box_kernel(c, _identity(len(c)), s, t), # pyright: ignore [reportPrivateUsage]
+    "direct": _inside_box_kernel__no_branch,
+    "direct_branchy": _inside_box_kernel__branchy,
     "identity_nogil": lambda c, s, t: _inside_box_kernel_nogil(c, _identity(len(c)), s, t),
 }
 # for the assembly check
 DISPATCHERS = {
-    "facade_kernel": tf._inside_box_kernel,
-    "direct": _direct_kernel,
-    "direct_branchy": _direct_kernel_branchy,
+    "facade_kernel": tf._inside_box_kernel, # pyright: ignore [reportPrivateUsage]
+    "direct": _inside_box_kernel__no_branch,
+    "direct_branchy": _inside_box_kernel__branchy,
 }
 
 def make_points(n_rows: int, npartitions: int, ndim: int, mixed: bool) -> tuple[Points, AxisAlignedBoundingBox]:
@@ -98,14 +101,15 @@ def make_points(n_rows: int, npartitions: int, ndim: int, mixed: bool) -> tuple[
     if mixed:
         data["x"] = data["x"].astype(np.int32)
     data["gene"] = rng.integers(0, 100, n_rows)
-    df = dd.from_pandas(pd.DataFrame(data), npartitions=npartitions)
+    df = dd.from_pandas(pd.DataFrame(data), npartitions=npartitions) # pyright: ignore [reportUnknownVariableType, reportUnknownMemberType]
+    assert isinstance(df, dd.DataFrame)
     # ~ 40% of the range per axis
     box = AxisAlignedBoundingBox(extents={ax: Extent.from_min_max(300, 700) for ax in axes})
     return Points.parse(df, CoordSystem(axes=tuple(axes)), feature_key=None, instance_key=None), box
 
 
 def best_of(fn: Callable[[], object]) -> float:
-    times = []
+    times: list[float] = []
     for _ in range(REPEATS):
         t = time.perf_counter()
         fn()
@@ -125,21 +129,21 @@ def scale_affine(cs: CoordSystem) -> AffineEdge:
     )
 
 
-def bench_foreign() -> None:
+def bench_pandas_vs_njit() -> None:
     """foreign_box_sel (inverse + intrinsic prefilter + transform + second mask) vs the fused njit kernel."""
     print("\n=== foreign_box_sel vs foreign_box_sel_njit (synchronous scheduler) ===")
     with dask.config.set(scheduler="synchronous"):
         for kind in ("rotation_30", "scale_translation"):
-            for n in (100_000, 1_000_000, 10_000_000):
-                for p in (1, 8, 32):
-                    pts, _ = make_points(n, p, 2, False)
+            for num_points in (100_000, 1_000_000, 10_000_000):
+                for num_partitions in (1, 8, 32):
+                    pts, _ = make_points(num_points, num_partitions, 2, False)
                     affine = rotation_affine(pts.intrinsic, 30) if kind == "rotation_30" else scale_affine(pts.intrinsic)
                     box = AxisAlignedBoundingBox(
                         extents={Y: Extent.from_min_max(300, 700), X: Extent.from_min_max(200, 600)}
                     )
 
                     def default() -> pd.DataFrame:
-                        return pts.foreign_box_sel(foreign_box=box, intrinsic_to_foreign=affine)._dataframe.compute()
+                        return pts.foreign_box_sel(foreign_box=box, intrinsic_to_foreign=affine)._dataframe.compute() # pyright: ignore[reportUnknownMemberType]
 
                     def njit() -> pd.DataFrame:
                         return pts.foreign_box_sel_njit(foreign_box=box, intrinsic_to_foreign=affine)._dataframe.compute()
@@ -147,7 +151,7 @@ def bench_foreign() -> None:
                     pd.testing.assert_frame_equal(default(), njit())
                     t_default, t_njit = best_of(default), best_of(njit)
                     print(
-                        f"{kind:17s} n={n:>10,} p={p:>2}  {t_default * 1e3:8.1f}ms vs {t_njit * 1e3:8.1f}ms "
+                        f"{kind:17s} n={num_points:>10,} p={num_partitions:>2}  {t_default * 1e3:8.1f}ms vs {t_njit * 1e3:8.1f}ms "
                         f"({t_default / t_njit:4.1f}x)",
                         flush=True,
                     )
@@ -166,11 +170,7 @@ def bench_foreign() -> None:
 
     ref = numpy_unfused()
     assert np.array_equal(tf._inside_box_kernel(cols, affine, starts, stops), ref)
-    print(f"numpy unfused     {best_of(numpy_unfused) * 1e3:7.1f}ms")
-    print(f"njit fused        {best_of(lambda: tf._inside_box_kernel(cols, affine, starts, stops)) * 1e3:7.1f}ms")
-    identity = _identity(2)
-    print(f"njit identity     {best_of(lambda: tf._inside_box_kernel(cols, identity, starts, stops)) * 1e3:7.1f}ms")
-    print(f"njit direct       {best_of(lambda: _direct_kernel(cols, starts, stops)) * 1e3:7.1f}ms")
+    print(f"For reference, numpy unfused:     {best_of(numpy_unfused) * 1e3:7.1f}ms")
 
 
 def check_asm() -> None:
@@ -185,8 +185,8 @@ def check_asm() -> None:
 
 def main() -> None:
     print(sys.version.split()[0], "numba", nb.__version__, "numpy", np.__version__, "dask", dask.__version__)
-    if "--foreign-only" in sys.argv:
-        bench_foreign()
+    if "--pandas-vs-njit-only" in sys.argv:
+        bench_pandas_vs_njit()
         check_asm()
         return
 
@@ -198,9 +198,9 @@ def main() -> None:
 
     rows = []
     configs = [
-        (n, p, ndim, mixed)
-        for n in (100_000, 1_000_000, 10_000_000)
-        for p in (1, 8, 32)
+        (num_points, num_partitions, ndim, mixed)
+        for num_points in (100_000, 1_000_000, 10_000_000)
+        for num_partitions in (1, 8, 32)
         for ndim, mixed in ((2, False), (3, False), (2, True))
     ]
     for scheduler in ("synchronous", "threads"):
@@ -216,15 +216,15 @@ def main() -> None:
                 row = dict(sched=scheduler, rows=n, parts=p, ndim=ndim, mixed=mixed)
                 row["mask_default"] = best_of(lambda: pts.inside_box_mask(intrinsic_box=box).compute())
                 row["mask_njit"] = best_of(lambda: pts.inside_box_mask_njit(intrinsic_box=box).compute())
-                row["sel_default"] = best_of(lambda: pts.box_sel(intrinsic_box=box)._dataframe.compute())
-                row["sel_njit"] = best_of(lambda: pts.box_sel_njit(intrinsic_box=box)._dataframe.compute())
+                row["box_sel (default)"] = best_of(lambda: pts.box_sel(intrinsic_box=box)._dataframe.compute())
+                row["box_sel (njit)"] = best_of(lambda: pts.box_sel_njit(intrinsic_box=box)._dataframe.compute())
                 rows.append(row)
                 print(
                     f"{scheduler:11s} n={n:>10,} p={p:>2} ndim={ndim} mixed={mixed!s:5s} "
                     f"mask: {row['mask_default'] * 1e3:8.1f}ms vs {row['mask_njit'] * 1e3:8.1f}ms "
                     f"({row['mask_default'] / row['mask_njit']:4.1f}x)  "
-                    f"sel: {row['sel_default'] * 1e3:8.1f}ms vs {row['sel_njit'] * 1e3:8.1f}ms "
-                    f"({row['sel_default'] / row['sel_njit']:4.1f}x)",
+                    f"sel: {row['box_sel (default)'] * 1e3:8.1f}ms vs {row['box_sel (njit)'] * 1e3:8.1f}ms "
+                    f"({row['box_sel (default)'] / row['box_sel (njit)']:4.1f}x)",
                     flush=True,
                 )
 
@@ -259,7 +259,7 @@ def main() -> None:
             kernel = KERNELS[name]
             print(f"{name:16s} {best_of(lambda: list(ex.map(lambda c: kernel(c, starts, stops), chunks))) * 1e3:7.1f}ms")
 
-    bench_foreign()
+    bench_pandas_vs_njit()
     check_asm()
 
 

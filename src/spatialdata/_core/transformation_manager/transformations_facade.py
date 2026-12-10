@@ -180,34 +180,28 @@ class Label:
 
 @nb.njit(cache=True)
 def _inside_box_kernel[T: np.number[Any]](
-    columns: tuple[npt.NDArray[T], ...],  # one 1-D array per input axis of `affine`, all with the same dtype
-    affine: npt.NDArray[np.float64],  # (n_out_axes, n_in_axes + 1); last column is the translation
-    starts: tuple[float, ...],  # inclusive lower bound per output axis of `affine`
-    stops: tuple[float, ...],  # inclusive upper bound per output axis of `affine`
+    intrinsic_table_columns: tuple[npt.NDArray[T], ...],
+    intrinsic_to_foreign_affine: npt.NDArray[np.float64],
+    foreign_min: tuple[float, ...],
+    foreign_max: tuple[float, ...],
 ) -> npt.NDArray[np.bool_]:
     """Mask of the rows that, after the affine transform, lie inside the (inclusive) box.
 
-    Each row is transformed and compared to the box in the same loop iteration, so no transformed points are stored.
-    For a plain box selection, pass the identity matrix. This is as fast as reading the columns directly, since the
-    kernel is limited by memory bandwidth. The only difference: an infinite coordinate makes the row's other
-    coordinates NaN (`0.0 * inf`), so such a row is never inside, even if the box is unbounded.
-
-    `columns` must be a tuple of arrays with the same dtype, so that numba sees a `UniTuple` and can index it with a
-    runtime index. `starts` and `stops` are tuples rather than arrays, so that their length is part of the numba type:
-    each compiled version has a fixed number of axes, which lets LLVM unroll the inner loops.
+    columns: a tuple of DataFrame columns, each representing a coordinate in intrinsic space
+    intrinsic_to_foreign_affine: a row-major affine matrix of shape  len(foreign_min) + 1 x len(intrinsic_table_columns) + 1
+    foreign_min: inclusive minimum values of the bounding box in foreign space
+    foreign_max: inclusive maximum values of the bounding box in foreign space
     """
-    n_rows = columns[0].shape[0]
+    n_rows = intrinsic_table_columns[0].shape[0]
     out = np.empty(n_rows, dtype=np.bool_)
-    for i in range(n_rows):
+    for table_row_idx in range(n_rows):
         inside = True
-        for j in range(len(starts)):
-            v = affine[j, -1]
-            for k in range(len(columns)):
-                v += affine[j, k] * columns[k][i]
-            # Bitwise `&` and no early break: no branches, so LLVM can vectorize the row loop.
-            # Inclusive bounds, and NaN gives False, same as `ge`/`le`.
-            inside &= (starts[j] <= v) & (v <= stops[j])
-        out[i] = inside
+        for foreign_idx in range(len(foreign_min)):
+            foreign_coord = intrinsic_to_foreign_affine[foreign_idx, -1] # start with translation
+            for intrinsic_col_idx in range(len(intrinsic_table_columns)):
+                foreign_coord += intrinsic_to_foreign_affine[foreign_idx, intrinsic_col_idx] * intrinsic_table_columns[intrinsic_col_idx][table_row_idx]
+            inside &= (foreign_min[foreign_idx] <= foreign_coord) & (foreign_coord <= foreign_max[foreign_idx])
+        out[table_row_idx] = inside
     return out
 
 
